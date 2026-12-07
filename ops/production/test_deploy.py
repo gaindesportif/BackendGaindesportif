@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import deploy
+from deploy import Dokploy
 
 
 class ReleaseTests(unittest.TestCase):
@@ -75,7 +76,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_dokploy_reports_terminal_state_under_commit_metadata(self):
         revision = "a" * 40
-        api = deploy.Dokploy("http://127.0.0.1:3000", "test")
+        api = Dokploy("http://127.0.0.1:3000", "test")
         api.records = Mock(side_effect=[
             [],
             [{"title": "Commit message", "description": f"Commit: {revision}", "status": "done"}],

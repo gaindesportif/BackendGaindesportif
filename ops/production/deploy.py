@@ -114,7 +114,7 @@ class Dokploy:
         deadline = time.monotonic() + 1200
         while time.monotonic() < deadline:
             result = next((row.get("status") for row in self.records(app)
-                           if matches(row) and row.get("deploymentId") != ignored), None)
+                           if matches(row) and (ignored is None or row.get("deploymentId") != ignored)), None)
             if result == "done":
                 return
             if result == "error":
