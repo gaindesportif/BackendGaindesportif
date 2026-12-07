@@ -64,8 +64,9 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
   }
   async enqueue(
     tx: Prisma.TransactionClient,
-    input: {
-      accountId: string;
+    input: (
+      { accountId: string; infraAccountId?: never } | { infraAccountId: string; accountId?: never }
+    ) & {
       kind: string;
       dedupeKey: string;
       expiresAt: Date;
@@ -80,6 +81,7 @@ export class MailService implements OnModuleInit, OnModuleDestroy {
       create: {
         id,
         accountId: input.accountId,
+        infraAccountId: input.infraAccountId,
         kind: input.kind,
         dedupeKey: input.dedupeKey,
         expiresAt: input.expiresAt,

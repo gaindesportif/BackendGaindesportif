@@ -10,6 +10,7 @@ import { AdminModule } from './admin/admin.module';
 import { ShopModule } from './shop/shop.module';
 import { CustomerModule } from './customer/customer.module';
 import { EditorialModule } from './editorial/editorial.module';
+import { InfraModule } from './infra/infra.module';
 import { HealthController } from './health/health.controller';
 @Module({
   imports: [
@@ -25,6 +26,7 @@ import { HealthController } from './health/health.controller';
     ShopModule,
     CustomerModule,
     EditorialModule,
+    InfraModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: ProxyThrottlerGuard }],

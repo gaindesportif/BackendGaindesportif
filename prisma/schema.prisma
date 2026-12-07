@@ -281,8 +281,10 @@ model CustomerEmailToken {
 
 model MailOutbox {
   id          String          @id @default(uuid()) @db.Uuid
-  accountId   String          @map("account_id") @db.Uuid
-  account     CustomerAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  accountId      String?         @map("account_id") @db.Uuid
+  account        CustomerAccount? @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  infraAccountId String?         @map("infra_account_id") @db.Uuid
+  infraAccount   InfraAccount?  @relation(fields: [infraAccountId], references: [id], onDelete: Cascade)
   dedupeKey   String          @unique @map("dedupe_key") @db.VarChar(180)
   kind        String          @db.VarChar(40)
   status      String          @default("queued") @db.VarChar(16)
@@ -297,6 +299,7 @@ model MailOutbox {
 
   @@index([status, availableAt])
   @@index([accountId, createdAt])
+  @@index([infraAccountId, kind])
   @@map("mail_outbox")
   @@schema("gainde_v1")
 }
@@ -366,5 +369,57 @@ model MediaPushDelivery {
   @@index([nextAttemptAt])
   @@index([subscriptionId])
   @@map("media_push_deliveries")
+  @@schema("gainde_v1")
+}
+
+model InfraAccount {
+  id           String            @id @default(uuid()) @db.Uuid
+  email        String            @unique @db.VarChar(254)
+  displayName  String            @map("display_name") @db.VarChar(100)
+  passwordHash String            @map("password_hash") @db.VarChar(256)
+  createdAt    DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  workspace    InfraWorkspace?
+  sessions     InfraSession[]
+  resets       InfraResetToken[]
+  mail         MailOutbox[]
+
+  @@map("infra_accounts")
+  @@schema("gainde_v1")
+}
+
+model InfraWorkspace {
+  id        String       @id @default(uuid()) @db.Uuid
+  ownerId   String       @unique @map("owner_id") @db.Uuid
+  owner     InfraAccount @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("infra_workspaces")
+  @@schema("gainde_v1")
+}
+
+model InfraSession {
+  id        String       @id @default(uuid()) @db.Uuid
+  accountId String       @map("account_id") @db.Uuid
+  account   InfraAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  tokenHash String       @unique @map("token_hash") @db.VarChar(64)
+  expiresAt DateTime     @map("expires_at") @db.Timestamptz(3)
+
+  @@index([accountId])
+  @@index([expiresAt])
+  @@map("infra_sessions")
+  @@schema("gainde_v1")
+}
+
+model InfraResetToken {
+  id        String       @id @default(uuid()) @db.Uuid
+  accountId String       @map("account_id") @db.Uuid
+  account   InfraAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  tokenHash String       @unique @map("token_hash") @db.VarChar(64)
+  createdAt DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt DateTime     @map("expires_at") @db.Timestamptz(3)
+
+  @@index([accountId])
+  @@index([expiresAt])
+  @@map("infra_reset_tokens")
   @@schema("gainde_v1")
 }

@@ -13,7 +13,11 @@ export function configureApp(app: INestApplication) {
       res: import('express').Response,
       next: import('express').NextFunction,
     ) => {
-      if (req.path.startsWith('/api/v1/admin') || req.path.startsWith('/api/v1/customer'))
+      if (
+        req.path.startsWith('/api/v1/admin') ||
+        req.path.startsWith('/api/v1/customer') ||
+        req.path.startsWith('/api/v1/infra/')
+      )
         res.setHeader('Cache-Control', 'no-store');
       next();
     },

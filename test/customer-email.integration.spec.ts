@@ -23,6 +23,7 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
     smtp: SMTPServer;
   const received: string[] = [];
   const ids: string[] = [];
+  const infraIds: string[] = [];
   const admins: string[] = [];
   let rejected = false;
   const previous: Record<string, string | undefined> = {};
@@ -91,6 +92,7 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
   afterAll(async () => {
     if (db) {
       await db.customerAccount.deleteMany({ where: { id: { in: ids } } });
+      await db.infraAccount.deleteMany({ where: { id: { in: infraIds } } });
       await db.adminAccount.deleteMany({ where: { id: { in: admins } } });
     }
     await app?.close();
@@ -115,6 +117,100 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
     if (!value) throw new Error('Lien local absent');
     return value[1];
   };
+  it('ouvre un espace Infra isolé puis révoque les accès après une récupération par SMTP', async () => {
+    const account = await create();
+    const payload = {
+      email: account.user.email,
+      displayName: 'Exploitant de test',
+      password: 'M6test',
+    };
+    const server = request(app.getHttpServer());
+    const route = '/api/v1/infra/auth';
+    await server
+      .post(route + '/register')
+      .send({ ...payload, password: 'M5tes' })
+      .expect(400);
+    const registered = await server
+      .post(route + '/register')
+      .send(payload)
+      .expect(201);
+    const infra = registered.body;
+    infraIds.push(infra.user.id);
+    expect(infra.user.id).not.toBe(account.user.id);
+    await server
+      .post(route + '/register')
+      .send({ ...payload, email: payload.email.toUpperCase() })
+      .expect(409);
+    expect(await db.infraWorkspace.count({ where: { ownerId: infra.user.id } })).toBe(1);
+    await server.get(route + '/me').expect(401);
+    await server
+      .get(route + '/me')
+      .auth(account.token, { type: 'bearer' })
+      .expect(401);
+    const privateSpace = await server
+      .get(route + '/me')
+      .auth(infra.token, { type: 'bearer' })
+      .expect(200);
+    expect(privateSpace.body).toEqual({ user: infra.user, workspace: infra.workspace });
+    const unknown = await server
+      .post(route + '/forgot')
+      .send({ email: 'inconnu@example.test' })
+      .expect(200);
+    const known = await server
+      .post(route + '/forgot')
+      .send({ email: infra.user.email })
+      .expect(200);
+    expect(known.body).toEqual(unknown.body);
+    const entry = await db.mailOutbox.findFirstOrThrow({
+      where: { infraAccountId: infra.user.id },
+    });
+    expect(entry.accountId).toBeNull();
+    expect(entry.payload).not.toContain(infra.user.email);
+    await mail.processPending();
+    expect(received.at(-1)).toContain('/infra/reinitialiser#token=');
+    const body = { token: token(), newPassword: 'M9test' };
+    await server
+      .post(route + '/reset')
+      .send({ ...body, newPassword: 'M5tes' })
+      .expect(400);
+    await server
+      .post(route + '/reset')
+      .send(body)
+      .expect(204);
+    await server
+      .post(route + '/reset')
+      .send(body)
+      .expect(400);
+    await server
+      .get(route + '/me')
+      .auth(infra.token, { type: 'bearer' })
+      .expect(401);
+    await server
+      .post(route + '/login')
+      .send({ email: infra.user.email, password: payload.password })
+      .expect(401);
+    const login = await server
+      .post(route + '/login')
+      .send({
+        email: infra.user.email.toUpperCase(),
+        password: body.newPassword,
+      })
+      .expect(200);
+    expect(login.body.workspace).toEqual(infra.workspace);
+    await server
+      .post(route + '/logout')
+      .auth(login.body.token, { type: 'bearer' })
+      .expect(204);
+    await server
+      .get(route + '/me')
+      .auth(login.body.token, { type: 'bearer' })
+      .expect(401);
+    await expect(customers.authenticate(account.token)).resolves.toHaveProperty(
+      'user.id',
+      account.user.id,
+    );
+  });
+
   it('expédie une confirmation chiffrée en file, sans exposer le jeton, puis confirme une seule fois', async () => {
     const account = await create();
     expect(account.verificationQueued).toBe(true);
