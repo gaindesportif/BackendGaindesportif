@@ -91,14 +91,15 @@ export function validateEnvironment(input: Record<string, unknown>) {
       mail.NODE_ENV === 'test' && ['localhost', '127.0.0.1', '::1'].includes(mail.SMTP_HOST || '');
     if (!mailValues.every(Boolean) || (!local && (!mail.SMTP_USER || !mail.SMTP_PASSWORD)))
       throw new Error('Configuration e-mail incomplète.');
-    if (
-      !local &&
-      (mail.SMTP_HOST !== 'smtp.gmail.com' ||
-        ![465, 587].includes(mail.SMTP_PORT) ||
-        mail.SMTP_USER !== 'gaindesportif@gmail.com' ||
-        mail.MAIL_FROM !== mail.SMTP_USER)
-    )
-      throw new Error('Utilisez le compte Gmail expéditeur configuré et SMTP chiffré.');
+    const gmail =
+      mail.SMTP_HOST === 'smtp.gmail.com' &&
+      mail.SMTP_USER === 'gaindesportif@gmail.com' &&
+      mail.MAIL_FROM === mail.SMTP_USER;
+    const brevo =
+      mail.SMTP_HOST === 'smtp-relay.brevo.com' &&
+      mail.MAIL_FROM === 'support@gaindesportif.com';
+    if (!local && (![465, 587].includes(mail.SMTP_PORT) || !(gmail || brevo)))
+      throw new Error('Utilisez un expéditeur Gaindé autorisé avec SMTP chiffré.');
   }
   const origins = result.data.FRONTEND_ORIGINS.split(',').map((v) => v.trim());
   if (

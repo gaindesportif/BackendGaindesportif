@@ -40,6 +40,21 @@ describe('configuration e-mail', () => {
     ])
       expect(() => validateEnvironment({ ...base, ...mail, ...change })).toThrow();
   });
+  it('accepte le relais Brevo pour le support Gaindé sur STARTTLS', () => {
+    const brevo = {
+      ...base,
+      ...mail,
+      NODE_ENV: 'production',
+      FRONTEND_ORIGINS: 'https://gaindesportif.com',
+      SMTP_HOST: 'smtp-relay.brevo.com',
+      SMTP_PORT: 587,
+      SMTP_USER: 'example@smtp-brevo.com',
+      MAIL_FROM: 'support@gaindesportif.com',
+    };
+    expect(validateEnvironment(brevo).MAIL_ENABLED).toBe(true);
+    expect(() => validateEnvironment({ ...brevo, MAIL_FROM: 'other@example.test' })).toThrow();
+    expect(() => validateEnvironment({ ...brevo, SMTP_PORT: 1025 })).toThrow();
+  });
   it('autorise le SMTP local uniquement pour les tests et exige une origine sans chemin', () => {
     expect(
       validateEnvironment({
