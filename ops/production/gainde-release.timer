@@ -1,0 +1,10 @@
+[Unit]
+Description=Recherche les versions Gaindé Sportif validées
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

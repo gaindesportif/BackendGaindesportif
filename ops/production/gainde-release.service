@@ -1,0 +1,16 @@
+[Unit]
+Description=Déploiement Gaindé Sportif après validation GitHub
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+StateDirectory=gainde-release
+StateDirectoryMode=0700
+UMask=0077
+LoadCredential=dokploy-token:/etc/gainde-release/dokploy-token
+LoadCredential=migration-url:/etc/gainde-release/migration-url
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/flock -n /var/lib/gainde-release/run.lock /usr/bin/python3 /opt/gainde-release/deploy.py
+TimeoutStartSec=100min
