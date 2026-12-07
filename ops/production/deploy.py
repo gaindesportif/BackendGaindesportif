@@ -93,8 +93,12 @@ class Dokploy:
 
     def deploy(self, app, repo, revision, retry):
         title = f"Gainde {revision}"
+        def matches(row):
+            # Dokploy 0.29.8 replaces the queued title with Git metadata after the build.
+            return row.get("title") == title or row.get("description") == f"Commit: {revision}"
+
         records = self.records(app)
-        current = next((row for row in records if row.get("title") == title), {})
+        current = next((row for row in records if matches(row)), {})
         failed = current.get("status") == "error"
         if failed and not retry:
             raise ReleaseError(f"Dokploy a échoué pour {revision[:12]}. Consulter son journal.")
@@ -110,7 +114,7 @@ class Dokploy:
         deadline = time.monotonic() + 1200
         while time.monotonic() < deadline:
             result = next((row.get("status") for row in self.records(app)
-                           if row.get("title") == title and row.get("deploymentId") != ignored), None)
+                           if matches(row) and row.get("deploymentId") != ignored), None)
             if result == "done":
                 return
             if result == "error":

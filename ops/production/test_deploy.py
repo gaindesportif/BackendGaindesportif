@@ -73,6 +73,17 @@ class ReleaseTests(unittest.TestCase):
             self.release(["a" * 40, "b" * 40], ready=fail)
         self.assertEqual(self.events, ["migration", "backend-id"])
 
+    def test_dokploy_reports_terminal_state_under_commit_metadata(self):
+        revision = "a" * 40
+        api = deploy.Dokploy("http://127.0.0.1:3000", "test")
+        api.records = Mock(side_effect=[
+            [],
+            [{"title": "Commit message", "description": f"Commit: {revision}", "status": "done"}],
+        ])
+        api.call = Mock()
+        api.deploy("backend-id", "https://git.example/repo", revision, False)
+        self.assertEqual(api.call.call_count, 2)
+
     def test_migration_requires_verified_backup(self):
         def docker(args, **_):
             if args[0] == "git" and "rev-parse" in args:
