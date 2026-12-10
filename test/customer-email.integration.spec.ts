@@ -3,6 +3,8 @@ import { Test } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import type { INestApplication } from '@nestjs/common';
 import { SMTPServer } from 'smtp-server';
+import { generateVAPIDKeys, sendNotification } from 'web-push';
+import { OrderPushService } from '../src/customer/order-push.service';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { configureApp } from '../src/bootstrap';
@@ -11,6 +13,10 @@ import { MailService } from '../src/mail/mail.service';
 import { CustomerService } from '../src/customer/customer.service';
 import { CustomerManagementService } from '../src/customer/customer-management.service';
 import { hashPassword } from '../src/admin/password';
+jest.mock('web-push', () => ({
+  ...jest.requireActual('web-push'),
+  sendNotification: jest.fn().mockResolvedValue({ statusCode: 201 }),
+}));
 const testUrl = process.env.DATABASE_TEST_URL;
 const run = testUrl ? describe : describe.skip;
 const password = 'local-mail-test-password-123';
@@ -25,6 +31,7 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
   const ids: string[] = [];
   const infraIds: string[] = [];
   const admins: string[] = [];
+  const products: string[] = [];
   let rejected = false;
   const previous: Record<string, string | undefined> = {};
   beforeAll(async () => {
@@ -34,14 +41,19 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
       !target.pathname.includes('test')
     )
       throw new Error('Base locale de test requise');
+    const vapid = generateVAPIDKeys();
     const values: Record<string, string> = {
+      MEDIA_PUSH_PUBLIC_KEY: vapid.publicKey,
+      MEDIA_PUSH_PRIVATE_KEY: vapid.privateKey,
+      MEDIA_PUSH_SUBJECT: 'mailto:sender@example.test',
       NODE_ENV: 'test',
       DATABASE_URL: testUrl!,
       DIRECT_URL: testUrl!,
       MAIL_ENABLED: 'true',
-      SMTP_HOST: '127.0.0.1',
+      SMTP_HOST: '::1',
       SMTP_PORT: '1025',
-      MAIL_FROM: 'sender@example.test',
+      MAIL_FROM: 'support@gaindesportif.com',
+      ORDER_ALERT_EMAIL: 'commercial@example.test',
       MAIL_ENCRYPTION_KEY: randomBytes(32).toString('base64'),
       CUSTOMER_SITE_URL: 'http://localhost:3100',
     };
@@ -75,7 +87,10 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
         });
       },
     });
-    await new Promise<void>((resolve) => smtp.listen(1025, '127.0.0.1', resolve));
+    await new Promise<void>((resolve, reject) => {
+      smtp.once('error', reject);
+      smtp.listen(1025, '::1', resolve);
+    });
     const { AppModule } = await import('../src/app.module');
     const mod = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(DatabaseService)
@@ -94,6 +109,8 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
       await db.customerAccount.deleteMany({ where: { id: { in: ids } } });
       await db.infraAccount.deleteMany({ where: { id: { in: infraIds } } });
       await db.adminAccount.deleteMany({ where: { id: { in: admins } } });
+      await db.productMedia.deleteMany({ where: { productId: { in: products } } });
+      await db.product.deleteMany({ where: { id: { in: products } } });
     }
     await app?.close();
     if (smtp) await new Promise<void>((resolve) => smtp.close(resolve));
@@ -428,6 +445,280 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
       }),
     ).toBe(0);
   });
+  it('valide les variantes, le flocage, le suivi, le push et les avis d’une vraie demande locale', async () => {
+    const server = request(app.getHttpServer());
+    const product = await db.product.create({
+      data: {
+        slug: 'maillot-recette-' + randomUUID(),
+        name: 'Maillot de recette',
+        description: 'Article synthétique',
+        category: 'maillots',
+        status: 'published',
+        availability: 'available',
+        stockQuantity: 5,
+        priceXof: 12000,
+        playerPriceXof: 16000,
+        flockingPriceXof: 2000,
+        kidsEnabled: true,
+        sizes: ['M'],
+        colors: ['Vert'],
+        previewColor: 'Bleu marine',
+      },
+    });
+    products.push(product.id);
+    const photos = ['front', 'back'].map((view, position) => ({
+      productId: product.id,
+      view,
+      position,
+      publicId: `recette/${product.id}/${view}`,
+      resourceType: 'image',
+      state: 'ready' as const,
+      secureUrl: `https://res.cloudinary.com/test/image/upload/${view}.webp`,
+      expiresAt: new Date(),
+    }));
+    await db.productMedia.createMany({ data: photos });
+    const account = await create();
+    await mail.processPending();
+    await customers.verifyEmail(token());
+    const other = await create();
+    const admin = await db.adminAccount.create({
+      data: {
+        username: 'recette-' + randomUUID(),
+        role: 'admin',
+        displayName: 'Admin de recette',
+        passwordHash: await hashPassword(password),
+      },
+    });
+    admins.push(admin.id);
+    const login = await server
+      .post('/api/v1/admin/auth/login')
+      .send({ username: admin.username, password })
+      .expect(200);
+    const adminToken = login.body.token as string;
+    const push = '/api/v1/admin/order-notifications';
+    const endpoint = 'https://fcm.googleapis.com/fcm/send/' + randomUUID();
+    const key = Buffer.concat([Buffer.from([4]), randomBytes(64)]).toString('base64url');
+    const subscription = { endpoint, auth: randomBytes(16).toString('base64url'), p256dh: key };
+    await server
+      .post(push + '/subscribe')
+      .send(subscription)
+      .expect(401);
+    await server
+      .post(push + '/subscribe')
+      .auth(adminToken, { type: 'bearer' })
+      .send({ ...subscription, endpoint: 'https://example.test/push' })
+      .expect(400);
+    await server
+      .post(push + '/subscribe')
+      .auth(adminToken, { type: 'bearer' })
+      .send(subscription)
+      .expect(204);
+    const payload = {
+      productId: product.id,
+      requestKey: randomUUID(),
+      quantity: 2,
+      edition: 'player',
+      age: 12,
+      color: 'Vert',
+      fulfillment: 'delivery',
+      withFlocking: true,
+      flocking: {
+        name: 'Équipe Recette',
+        number: '08',
+        inkColor: 'or',
+        namePosition: { x: 54, y: 32 },
+        numberPosition: { x: 48, y: 62 },
+      },
+    };
+    const checkout = (body: object, bearer = account.token) =>
+      server.post('/api/v1/customer/requests/checkout').auth(bearer, { type: 'bearer' }).send(body);
+    await checkout(payload).expect(400);
+    const profile = await server
+      .patch('/api/v1/customer/profile')
+      .auth(account.token, { type: 'bearer' })
+      .send({
+        displayName: 'Client de recette',
+        phone: '77 000 00 00',
+        region: 'Dakar',
+        locality: 'Quartier de recette',
+      })
+      .expect(200);
+    expect(profile.body.user.phone).toBe('+221770000000');
+    await checkout({ ...payload, age: 13 }).expect(400);
+    await checkout({ ...payload, size: 'M' }).expect(400);
+    await checkout({ ...payload, quantity: 6 }).expect(400);
+    await checkout({ ...payload, priceXof: 1 }).expect(400);
+    await checkout({
+      ...payload,
+      flocking: { ...payload.flocking, namePosition: { x: 100, y: 34 } },
+    }).expect(400);
+    await checkout({ ...payload, flocking: { ...payload.flocking, inkColor: '#fff' } }).expect(400);
+    const accepted = await checkout(payload).expect(201);
+    const entryId = accepted.body.id as string;
+    expect(accepted.body.unitPriceXof).toBe(18000);
+    expect((await checkout(payload).expect(201)).body.id).toBe(entryId);
+    await checkout({ ...payload, quantity: 1 }).expect(409);
+    await checkout({ ...payload, flocking: { ...payload.flocking, inkColor: 'rouge' } }).expect(
+      409,
+    );
+    const commercialAlert = await db.mailOutbox.findUniqueOrThrow({
+      where: { dedupeKey: `commercial_order:${entryId}` },
+    });
+    expect(commercialAlert.status).toBe('queued');
+    expect(
+      await db.mailOutbox.count({
+        where: { accountId: account.user.id, kind: 'commercial_order' },
+      }),
+    ).toBe(1);
+    expect(commercialAlert.payload).not.toContain('commercial@example.test');
+    rejected = true;
+    try {
+      await mail.processPending();
+    } finally {
+      rejected = false;
+    }
+    await db.mailOutbox.update({
+      where: { id: commercialAlert.id },
+      data: { availableAt: new Date(0) },
+    });
+    await mail.processPending();
+    const alerts = received.filter(
+      (message) => message.includes('To: commercial@example.test') && message.includes(entryId),
+    );
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('support@gaindesportif.com');
+    expect(alerts[0]).toContain(`/administration/demandes?reference=${entryId}`);
+    expect(alerts[0]).toContain('Quantit=C3=A9 : 2');
+    expect(alerts[0]).toMatch(/36(?: |=[0-9A-F]{2})+000 F CFA/);
+    expect(alerts[0]).not.toContain(account.user.email);
+    expect(alerts[0]).not.toContain('770000000');
+    expect(alerts[0]).not.toContain('Quartier de recette');
+    expect(await db.mailOutbox.findUnique({ where: { id: commercialAlert.id } })).toMatchObject({
+      status: 'sent',
+      payload: null,
+      attempts: 2,
+    });
+    const orderPush = app.get(OrderPushService);
+    expect(await db.orderPushDelivery.count({ where: { requestId: entryId } })).toBe(1);
+    await orderPush.dispatch();
+    expect(await db.orderPushDelivery.count({ where: { requestId: entryId } })).toBe(0);
+    expect(sendNotification).toHaveBeenLastCalledWith(
+      expect.objectContaining({ endpoint }),
+      JSON.stringify({ title: 'Nouvelle demande boutique', path: '/administration/demandes' }),
+      expect.any(Object),
+    );
+    const adminOrders = await server
+      .get('/api/v1/admin/customer-requests')
+      .auth(adminToken, { type: 'bearer' })
+      .expect(200);
+    expect(
+      adminOrders.body.items.find((item: { id: string }) => item.id === entryId).orderDetails,
+    ).toMatchObject({
+      image: photos[0].secureUrl,
+      backImage: photos[1].secureUrl,
+      age: 12,
+      edition: 'player',
+      fulfillment: 'delivery',
+      flocking: payload.flocking,
+      flockingPreviewColor: 'Bleu marine',
+      contact: { phone: '+221770000000', region: 'Dakar', locality: 'Quartier de recette' },
+    });
+    const byReference = (reference: string) =>
+      server.get('/api/v1/admin/customer-requests').query({ reference });
+    await byReference(entryId).expect(401);
+    const targetOrder = await byReference(entryId).auth(adminToken, { type: 'bearer' }).expect(200);
+    expect(targetOrder.body.items.map((item: { id: string }) => item.id)).toEqual([entryId]);
+    const unknownOrder = await byReference(randomUUID())
+      .auth(adminToken, { type: 'bearer' })
+      .expect(200);
+    expect(unknownOrder.body.items).toEqual([]);
+    await byReference('invalid').auth(adminToken, { type: 'bearer' }).expect(400);
+    const review = (rating: number, bearer = account.token) =>
+      server
+        .post('/api/v1/customer/reviews')
+        .auth(bearer, { type: 'bearer' })
+        .send({ productId: product.id, rating, comment: 'Avis de recette' });
+    await review(5).expect(403);
+    const change = (status: string, version: number) =>
+      server
+        .patch(`/api/v1/admin/customer-requests/${entryId}/status`)
+        .auth(adminToken, { type: 'bearer' })
+        .send({ status, version, confirmed: true });
+    await change('delivered', 0).expect(400);
+    expect((await change('received', 0).expect(200)).body.notification).toBe('queued');
+    await mail.processPending();
+    expect(
+      received.some(
+        (message) =>
+          message.includes(entryId) &&
+          message.includes('To: ' + account.user.email) &&
+          message.includes('support@gaindesportif.com'),
+      ),
+    ).toBe(true);
+    await change('preparing', 0).expect(409);
+    await change('preparing', 1).expect(200);
+    await change('ready', 2).expect(400);
+    await change('shipped', 2).expect(200);
+    await change('delivered', 3).expect(200);
+    const deliveredOrders = await management.list();
+    expect(deliveredOrders.items.find((item) => item.id === entryId)).toMatchObject({
+      processingStatus: 'delivered',
+      notificationStatus: 'sent',
+    });
+    expect(
+      await db.mailOutbox.count({ where: { accountId: account.user.id, kind: 'request_status' } }),
+    ).toBe(1);
+    await review(0).expect(400);
+    await review(5, other.token).expect(403);
+    await review(5).expect(201);
+    await review(4).expect(201);
+    const reviews = await server.get(`/api/v1/products/${product.slug}/reviews`).expect(200);
+    expect(reviews.body).toMatchObject({
+      total: 1,
+      average: 4,
+      items: [{ rating: 4, comment: 'Avis de recette' }],
+    });
+    expect(reviews.body.items[0]).not.toHaveProperty('accountId');
+    await server
+      .delete('/api/v1/customer/requests')
+      .auth(account.token, { type: 'bearer' })
+      .expect(204);
+    const active = await server
+      .get('/api/v1/customer/requests')
+      .auth(account.token, { type: 'bearer' })
+      .expect(200);
+    expect(active.body.items[0]).toMatchObject({ id: entryId, processingStatus: 'delivered' });
+    const isolated = await server
+      .get('/api/v1/customer/requests')
+      .auth(other.token, { type: 'bearer' })
+      .expect(200);
+    expect(isolated.body.items).toEqual([]);
+    await server
+      .post(push + '/unsubscribe')
+      .auth(adminToken, { type: 'bearer' })
+      .send({ endpoint })
+      .expect(204);
+    const pickup = await checkout({
+      productId: product.id,
+      requestKey: randomUUID(),
+      quantity: 1,
+      size: 'M',
+      color: 'Vert',
+      fulfillment: 'pickup',
+      edition: 'fan',
+    }).expect(201);
+    expect(pickup.body.unitPriceXof).toBe(12000);
+    const changePickup = (status: string, version: number) =>
+      server
+        .patch(`/api/v1/admin/customer-requests/${pickup.body.id}/status`)
+        .auth(adminToken, { type: 'bearer' })
+        .send({ status, version, confirmed: true });
+    await changePickup('received', 0).expect(200);
+    await changePickup('preparing', 1).expect(200);
+    await changePickup('shipped', 2).expect(400);
+    await changePickup('ready', 2).expect(200);
+    await changePickup('delivered', 3).expect(200);
+  }, 20000);
   it('supprime les jetons et les e-mails en attente avec le compte', async () => {
     const account = await create();
     await customers.forgot(account.user.email);
@@ -447,7 +738,7 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
       expect(account.verificationQueued).toBe(false);
       const auth = await customers.authenticate(account.token);
       expect(auth.user.emailVerifiedAt).toBeNull();
-      await customers.updateProfile(auth, 'Client sans e-mail');
+      await customers.updateProfile(auth, { displayName: 'Client sans e-mail' });
       await request(app.getHttpServer())
         .post('/api/v1/customer/auth/forgot')
         .send({ email: account.user.email })

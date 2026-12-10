@@ -48,6 +48,7 @@ const schema = z.object({
   SMTP_USER: z.email().optional(),
   SMTP_PASSWORD: z.string().min(12).optional(),
   MAIL_FROM: z.email().optional(),
+  ORDER_ALERT_EMAIL: z.union([z.email(), z.literal('')]).optional(),
   MAIL_ENCRYPTION_KEY: z
     .string()
     .refine((v) => /^[A-Za-z0-9+/]{43}=$/.test(v) && Buffer.from(v, 'base64').length === 32)
@@ -96,8 +97,7 @@ export function validateEnvironment(input: Record<string, unknown>) {
       mail.SMTP_USER === 'gaindesportif@gmail.com' &&
       mail.MAIL_FROM === mail.SMTP_USER;
     const brevo =
-      mail.SMTP_HOST === 'smtp-relay.brevo.com' &&
-      mail.MAIL_FROM === 'support@gaindesportif.com';
+      mail.SMTP_HOST === 'smtp-relay.brevo.com' && mail.MAIL_FROM === 'support@gaindesportif.com';
     if (!local && (![465, 587].includes(mail.SMTP_PORT) || !(gmail || brevo)))
       throw new Error('Utilisez un expéditeur Gaindé autorisé avec SMTP chiffré.');
   }
@@ -114,5 +114,12 @@ export function validateEnvironment(input: Record<string, unknown>) {
   ) {
     throw new Error('FRONTEND_ORIGINS doit contenir des origines exactes (HTTPS en production).');
   }
-  return result.data;
+  return {
+    ...result.data,
+    ORDER_ALERT_EMAIL:
+      mail.ORDER_ALERT_EMAIL ??
+      (mail.NODE_ENV === 'production' && mail.MAIL_FROM === 'support@gaindesportif.com'
+        ? 'commercialgaindesportif@gmail.com'
+        : undefined),
+  };
 }

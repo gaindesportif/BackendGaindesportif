@@ -75,6 +75,8 @@ model AdminAccount {
   createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
   sessions     AdminSession[]
 
+  pushSubscriptions OrderPushSubscription[]
+
   @@map("admin_accounts")
   @@schema("gainde_v1")
 }
@@ -126,6 +128,10 @@ model Product {
   views            CustomerProductView[]
   customerRequests CustomerPreparedRequest[]
 
+  playerPriceXof Int? @map("player_price_xof")
+  kidsEnabled Boolean @default(false) @map("kids_enabled")
+  reviews ProductReview[]
+
   @@index([status, createdAt(sort: Desc)])
   @@map("products")
   @@schema("gainde_v1")
@@ -152,6 +158,8 @@ model ProductMedia {
   lastError     String?    @map("last_error") @db.VarChar(100)
   createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
 
+  view String? @db.VarChar(8)
+
   @@index([productId, state, position])
   @@index([state, nextAttemptAt])
   @@map("product_media")
@@ -173,6 +181,11 @@ model CustomerAccount {
   wishlist        CustomerWishlist[]
   views           CustomerProductView[]
   requests        CustomerPreparedRequest[]
+
+  phone String? @db.VarChar(16)
+  region String? @db.VarChar(40)
+  locality String? @db.VarChar(120)
+  reviews ProductReview[]
 
   @@map("customer_accounts")
   @@schema("gainde_v1")
@@ -239,6 +252,9 @@ model CustomerPreparedRequest {
   color            String?               @db.VarChar(40)
   createdAt        DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
 
+  orderDetails Json? @map("order_details")
+  pushDeliveries OrderPushDelivery[]
+
   @@unique([accountId, requestKey])
   @@index([accountId, createdAt(sort: Desc)])
   @@index([productId])
@@ -249,6 +265,8 @@ model CustomerPreparedRequest {
 enum CustomerRequestStatus {
   prepared
   received
+  preparing
+  ready
   shipped
   delivered
   cancelled
@@ -421,5 +439,50 @@ model InfraResetToken {
   @@index([accountId])
   @@index([expiresAt])
   @@map("infra_reset_tokens")
+  @@schema("gainde_v1")
+}
+
+model ProductReview {
+  productId String @map("product_id") @db.Uuid
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  accountId String @map("account_id") @db.Uuid
+  account CustomerAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  rating Int
+  comment String @db.VarChar(1000)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@id([productId, accountId])
+  @@index([accountId])
+  @@map("product_reviews")
+  @@schema("gainde_v1")
+}
+
+model OrderPushSubscription {
+  id String @id @db.VarChar(64)
+  adminId String @map("admin_id") @db.Uuid
+  admin AdminAccount @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  endpoint String @db.VarChar(2048)
+  auth String @db.VarChar(22)
+  p256dh String @db.VarChar(87)
+  deliveries OrderPushDelivery[]
+
+  @@index([adminId])
+  @@map("order_push_subscriptions")
+  @@schema("gainde_v1")
+}
+
+model OrderPushDelivery {
+  requestId String @map("request_id") @db.Uuid
+  request CustomerPreparedRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  subscriptionId String @map("subscription_id") @db.VarChar(64)
+  subscription OrderPushSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  attempts Int @default(0)
+  nextAttemptAt DateTime @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+
+  @@id([requestId, subscriptionId])
+  @@index([nextAttemptAt])
+  @@index([subscriptionId])
+  @@map("order_push_deliveries")
   @@schema("gainde_v1")
 }

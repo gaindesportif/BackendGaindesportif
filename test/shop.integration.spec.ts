@@ -5,6 +5,7 @@ import { INestApplication, ServiceUnavailableException } from '@nestjs/common';
 import request from 'supertest';
 import { configureApp } from '../src/bootstrap';
 import { DatabaseService } from '../src/database/database.service';
+import { AdminService } from '../src/admin/admin.service';
 import { hashPassword } from '../src/admin/password';
 import { CloudinaryService, MEDIA_LIMITS } from '../src/shop/cloudinary.service';
 import { ShopService } from '../src/shop/shop.service';
@@ -23,6 +24,7 @@ run('Boutique HTTP ↔ PostgreSQL local (Cloudinary simulé, aucune écriture Ne
   let secondId: string;
   let mediaId: string;
   const usernames = [`test-owner-${Date.now()}`, `Àdmin-Recette+${Date.now()}@example.test`];
+  const renamedOwner = usernames[0] + '-renomme';
   const ids: string[] = [];
   const cloud = {
     configuration: jest.fn().mockReturnValue({ configured: true, ...MEDIA_LIMITS }),
@@ -92,7 +94,7 @@ run('Boutique HTTP ↔ PostgreSQL local (Cloudinary simulé, aucune écriture Ne
     await shop.runCleanup().catch(() => undefined);
     await db.productMedia.deleteMany({ where: { productId: { in: ids } } });
     await db.product.deleteMany({ where: { id: { in: ids } } });
-    await db.adminAccount.deleteMany({ where: { username: { in: usernames } } });
+    await db.adminAccount.deleteMany({ where: { username: { in: [...usernames, renamedOwner] } } });
     await app.close();
   });
   it('refuse accès anonyme, login invalide et champs de rôle inattendus', async () => {
@@ -176,6 +178,19 @@ run('Boutique HTTP ↔ PostgreSQL local (Cloudinary simulé, aucune écriture Ne
       .patch(`/api/v1/admin/accounts/${ownerId}`)
       .auth(ownerToken, { type: 'bearer' })
       .send({ active: false })
+      .expect(403);
+    await api()
+      .patch('/api/v1/admin/auth/username')
+      .auth(adminToken, { type: 'bearer' })
+      .send({ newUsername: 'renommage-interdit', currentPassword: 'mZ9V' })
+      .expect(403);
+    await api()
+      .delete(`/api/v1/admin/accounts/${adminId}`)
+      .auth(adminToken, { type: 'bearer' })
+      .expect(403);
+    await api()
+      .delete(`/api/v1/admin/accounts/${ownerId}`)
+      .auth(ownerToken, { type: 'bearer' })
       .expect(403);
     const me = await api()
       .get('/api/v1/admin/auth/me')
@@ -262,6 +277,46 @@ run('Boutique HTTP ↔ PostgreSQL local (Cloudinary simulé, aucune écriture Ne
       .patch(`/api/v1/admin/products/${productId}`)
       .auth(adminToken, { type: 'bearer' })
       .send({ priceXof: null })
+      .expect(400);
+  });
+  it('exige deux vues de maillot sur une nouvelle publication et protège le tarif Player', async () => {
+    const jersey = await shop.create({
+      ...productBody,
+      name: 'Maillot de recette recto verso',
+      category: 'maillots',
+      playerPriceXof: 16000,
+      flockingPriceXof: 2000,
+      kidsEnabled: true,
+    });
+    ids.push(jersey.id);
+    const photos: string[] = [];
+    for (const view of ['front', 'back'] as const) {
+      const ticket = await shop.uploadSignature(jersey.id, 'image');
+      await shop.confirmMedia(jersey.id, ticket.mediaId, { alt: view });
+      photos.push(ticket.mediaId);
+    }
+    const url = `/api/v1/admin/products/${jersey.id}`;
+    const patch = (data: object) =>
+      api().patch(url).auth(ownerToken, { type: 'bearer' }).send(data);
+    await patch({ status: 'published' }).expect(400);
+    await patch({ playerPriceXof: productBody.priceXof }).expect(400);
+    for (const [index, view] of (['front', 'back'] as const).entries()) {
+      await api()
+        .patch(`${url}/media/${photos[index]}`)
+        .auth(ownerToken, { type: 'bearer' })
+        .send({ view })
+        .expect(200);
+    }
+    await patch({ status: 'published' }).expect(200);
+    const current = await api().get(`/api/v1/products/${jersey.slug}`).expect(200);
+    expect(current.body).toMatchObject({
+      playerPriceXof: 16000,
+      kidsEnabled: true,
+      media: [{ view: 'front' }, { view: 'back' }],
+    });
+    await api()
+      .delete(`${url}/media/${photos[1]}`)
+      .auth(ownerToken, { type: 'bearer' })
       .expect(400);
   });
   it('change réellement la couverture et décale les autres médias sans positions en double', async () => {
@@ -426,13 +481,72 @@ run('Boutique HTTP ↔ PostgreSQL local (Cloudinary simulé, aucune écriture Ne
     await shop.runCleanup();
     expect(await db.product.findUnique({ where: { id: productId } })).toBeNull();
   });
-  it('révoque la session désactivée puis déconnecte le propriétaire', async () => {
+  it('renomme le propriétaire après vérification du mot de passe et révoque ses autres sessions', async () => {
+    const admins = app.get(AdminService);
+    const otherSession = await admins.login(usernames[0], 'hR7e');
+    const change = (newUsername: string, currentPassword: string) =>
+      api()
+        .patch('/api/v1/admin/auth/username')
+        .auth(ownerToken, { type: 'bearer' })
+        .send({ newUsername, currentPassword });
+    await change(renamedOwner, 'incorrect').expect(400);
+    await change(usernames[1].toUpperCase(), 'hR7e').expect(409);
+    await change(renamedOwner, 'hR7e').expect(200);
     await api()
-      .patch(`/api/v1/admin/accounts/${adminId}`)
+      .get('/api/v1/admin/auth/me')
+      .auth(otherSession.token, { type: 'bearer' })
+      .expect(401);
+    const me = await api()
+      .get('/api/v1/admin/auth/me')
       .auth(ownerToken, { type: 'bearer' })
-      .send({ active: false })
       .expect(200);
-    await api().get('/api/v1/admin/auth/me').auth(adminToken, { type: 'bearer' }).expect(401);
+    expect(me.body.user).toMatchObject({ id: ownerId, username: renamedOwner, role: 'owner' });
+    await expect(admins.login(usernames[0], 'hR7e')).rejects.toThrow('Identifiants incorrects.');
+    await expect(admins.login(renamedOwner.toUpperCase(), 'hR7e')).resolves.toMatchObject({
+      user: { id: ownerId, username: renamedOwner },
+    });
+  });
+  it('suspend, réactive puis supprime un administrateur en révoquant ses sessions', async () => {
+    const admins = app.get(AdminService);
+    const accountPath = `/api/v1/admin/accounts/${adminId}`;
+    const firstSession = await admins.login(usernames[1], 'mZ9V');
+    const push = await db.orderPushSubscription.create({
+      data: {
+        id: 'd'.repeat(64),
+        adminId,
+        endpoint: 'https://fcm.googleapis.com/send/admin-recette-synthetique',
+        p256dh: 'e'.repeat(87),
+        auth: 'f'.repeat(22),
+      },
+    });
+    const setActive = (active: boolean) =>
+      api().patch(accountPath).auth(ownerToken, { type: 'bearer' }).send({ active });
+    const suspended = await setActive(false).expect(200);
+    expect(suspended.body.active).toBe(false);
+    await api()
+      .get('/api/v1/admin/auth/me')
+      .auth(firstSession.token, { type: 'bearer' })
+      .expect(401);
+    await expect(admins.login(usernames[1], 'mZ9V')).rejects.toThrow('Identifiants incorrects.');
+
+    const reactivated = await setActive(true).expect(200);
+    expect(reactivated.body.active).toBe(true);
+    await api()
+      .get('/api/v1/admin/auth/me')
+      .auth(firstSession.token, { type: 'bearer' })
+      .expect(401);
+    const newSession = await admins.login(usernames[1], 'mZ9V');
+    await api()
+      .get('/api/v1/admin/products')
+      .auth(newSession.token, { type: 'bearer' })
+      .expect(200);
+
+    await api().delete(accountPath).auth(ownerToken, { type: 'bearer' }).expect(204);
+    await api().delete(accountPath).auth(ownerToken, { type: 'bearer' }).expect(204);
+    expect(await db.adminAccount.findUnique({ where: { id: adminId } })).toBeNull();
+    expect(await db.orderPushSubscription.findUnique({ where: { id: push.id } })).toBeNull();
+    await api().get('/api/v1/admin/auth/me').auth(newSession.token, { type: 'bearer' }).expect(401);
+    await expect(admins.login(usernames[1], 'mZ9V')).rejects.toThrow('Identifiants incorrects.');
     await api().post('/api/v1/admin/auth/logout').auth(ownerToken, { type: 'bearer' }).expect(204);
     await api().get('/api/v1/admin/auth/me').auth(ownerToken, { type: 'bearer' }).expect(401);
   });

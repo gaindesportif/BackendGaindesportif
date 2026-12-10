@@ -10,7 +10,7 @@ import { DatabaseService } from '../database/database.service';
 import { findAdminByUsername } from './admin-username';
 import { CreateAccountDto, UpdateAccountDto } from './admin.dto';
 import { hashPassword, verifyPassword } from './password';
-import type { AdminAccount } from '../generated/prisma/client';
+import type { AdminAccount, Prisma } from '../generated/prisma/client';
 
 export type AdminUser = Pick<
   AdminAccount,
@@ -38,8 +38,17 @@ export class AdminService {
       throw new UnauthorizedException('Identifiants incorrects.');
     const token = randomBytes(32).toString('base64url');
     const expiresAt = new Date(Date.now() + 8 * 60 * 60 * 1000);
-    await this.db.adminSession.create({
-      data: { tokenHash: digest(token), accountId: account.id, expiresAt },
+    await this.db.$transaction(async (tx) => {
+      const latest = await this.lockAccount(tx, account.id);
+      if (
+        !latest?.active ||
+        latest.passwordHash !== account.passwordHash ||
+        latest.username !== account.username
+      )
+        throw new UnauthorizedException('Identifiants incorrects.');
+      await tx.adminSession.create({
+        data: { tokenHash: digest(token), accountId: account.id, expiresAt },
+      });
     });
     return { token, expiresAt, user: this.safe(account) };
   }
@@ -56,17 +65,42 @@ export class AdminService {
   async logout(sessionId: string) {
     await this.db.adminSession.deleteMany({ where: { id: sessionId } });
   }
-  async changePassword(auth: AuthenticatedAdmin, current: string, password: string) {
-    const account = await this.db.adminAccount.findUniqueOrThrow({ where: { id: auth.user.id } });
-    if (!(await verifyPassword(current, account.passwordHash)))
-      throw new BadRequestException('Mot de passe actuel incorrect.');
-    const passwordHash = await hashPassword(password);
-    await this.db.$transaction([
-      this.db.adminAccount.update({ where: { id: account.id }, data: { passwordHash } }),
-      this.db.adminSession.deleteMany({
-        where: { accountId: account.id, id: { not: auth.sessionId } },
-      }),
-    ]);
+  changePassword(auth: AuthenticatedAdmin, current: string, password: string) {
+    return this.changeCredentials(auth, current, { password });
+  }
+  async changeUsername(auth: AuthenticatedAdmin, current: string, username: string) {
+    this.owner(auth);
+    try {
+      await this.changeCredentials(auth, current, { username });
+    } catch (error) {
+      if (isDuplicate(error)) throw new ConflictException('Cet identifiant existe déjà.');
+      throw error;
+    }
+  }
+  private async changeCredentials(
+    auth: AuthenticatedAdmin,
+    current: string,
+    change: { username: string } | { password: string },
+  ) {
+    await this.db.$transaction(async (tx) => {
+      const account = await this.lockAccount(tx, auth.user.id);
+      const session = await tx.adminSession.findFirst({
+        where: { id: auth.sessionId, accountId: auth.user.id, expiresAt: { gt: new Date() } },
+        select: { id: true },
+      });
+      if (!account?.active || !session) throw new UnauthorizedException('Session expirée.');
+      if ('username' in change && account.role !== 'owner')
+        throw new ForbiddenException('Accès propriétaire requis.');
+      if (!(await verifyPassword(current, account.passwordHash)))
+        throw new BadRequestException('Mot de passe actuel incorrect.');
+      if ('username' in change && change.username === account.username) return;
+      const data =
+        'username' in change ? change : { passwordHash: await hashPassword(change.password) };
+      await tx.adminAccount.update({ where: { id: auth.user.id }, data });
+      await tx.adminSession.deleteMany({
+        where: { accountId: auth.user.id, id: { not: auth.sessionId } },
+      });
+    });
   }
   owner(auth: AuthenticatedAdmin) {
     if (auth.user.role !== 'owner') throw new ForbiddenException('Accès propriétaire requis.');
@@ -93,11 +127,11 @@ export class AdminService {
   }
   async updateAccount(auth: AuthenticatedAdmin, id: string, dto: UpdateAccountDto) {
     this.owner(auth);
-    const account = await this.db.adminAccount.findUnique({ where: { id } });
-    if (!account || account.role === 'owner')
-      throw new ForbiddenException('Ce compte ne peut pas être modifié ici.');
     const passwordHash = dto.password ? await hashPassword(dto.password) : undefined;
     return this.db.$transaction(async (tx) => {
+      const account = await this.lockAccount(tx, id);
+      if (!account || account.role !== 'admin')
+        throw new ForbiddenException('Ce compte ne peut pas être modifié ici.');
       const updated = await tx.adminAccount.update({
         where: { id },
         data: { displayName: dto.displayName, active: dto.active, passwordHash },
@@ -107,6 +141,26 @@ export class AdminService {
         await tx.adminSession.deleteMany({ where: { accountId: id } });
       return updated;
     });
+  }
+  async deleteAccount(auth: AuthenticatedAdmin, id: string) {
+    this.owner(auth);
+    await this.db.$transaction(async (tx) => {
+      const account = await this.lockAccount(tx, id);
+      if (!account) return;
+      if (account.role !== 'admin')
+        throw new ForbiddenException('Ce compte ne peut pas être supprimé ici.');
+      // PostgreSQL supprime aussi les sessions et les abonnements Web Push du compte.
+      await tx.adminAccount.delete({ where: { id } });
+    });
+  }
+  private async lockAccount(tx: Prisma.TransactionClient, id: string) {
+    const [account] = await tx.$queryRaw<
+      Array<Pick<AdminAccount, 'active' | 'passwordHash' | 'role' | 'username'>>
+    >`
+      SELECT active, password_hash AS "passwordHash", role::text AS role, username
+      FROM gainde_v1.admin_accounts WHERE id = ${id}::uuid FOR UPDATE
+    `;
+    return account;
   }
   private safe(account: AdminUser): AdminUser {
     return {

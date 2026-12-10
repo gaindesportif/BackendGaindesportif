@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   HttpCode,
   Param,
@@ -13,7 +14,13 @@ import {
 import { Throttle } from '@nestjs/throttler';
 import { AdminGuard, type AdminRequest } from './admin.guard';
 import { AdminService } from './admin.service';
-import { CreateAccountDto, LoginDto, PasswordDto, UpdateAccountDto } from './admin.dto';
+import {
+  ChangeUsernameDto,
+  CreateAccountDto,
+  LoginDto,
+  PasswordDto,
+  UpdateAccountDto,
+} from './admin.dto';
 @Controller('admin')
 export class AdminController {
   constructor(private readonly admins: AdminService) {}
@@ -42,6 +49,13 @@ export class AdminController {
     await this.admins.changePassword(req.admin, dto.currentPassword, dto.newPassword);
     return { ok: true };
   }
+  @Patch('auth/username')
+  @UseGuards(AdminGuard)
+  @Throttle({ default: { limit: 5, ttl: 60000 } })
+  async username(@Req() req: AdminRequest, @Body() dto: ChangeUsernameDto) {
+    await this.admins.changeUsername(req.admin, dto.currentPassword, dto.newUsername);
+    return { ok: true };
+  }
   @Get('accounts')
   @UseGuards(AdminGuard)
   async accounts(@Req() req: AdminRequest) {
@@ -61,5 +75,11 @@ export class AdminController {
     @Body() dto: UpdateAccountDto,
   ) {
     return this.admins.updateAccount(req.admin, id, dto);
+  }
+  @Delete('accounts/:id')
+  @HttpCode(204)
+  @UseGuards(AdminGuard)
+  remove(@Req() req: AdminRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.admins.deleteAccount(req.admin, id);
   }
 }

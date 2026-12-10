@@ -2,6 +2,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { randomUUID } from 'node:crypto';
 import {
+  CustomerPasswordDto,
   CustomerPreparedRequestDto,
   CustomerResetDto,
   MergeWishlistDto,
@@ -11,11 +12,11 @@ import {
 const valid = {
   email: '  CUSTOMER@EXAMPLE.TEST ',
   displayName: '  Client local  ',
-  password: 'long-test-password-123',
+  password: 'Ter221',
   consent: true,
 };
 describe('Validation comptes clients', () => {
-  it('normalise email/nom et exige consentement, mot de passe long et champs stricts', async () => {
+  it('normalise email/nom et exige consentement, au moins six caractères et champs stricts', async () => {
     const dto = plainToInstance(RegisterCustomerDto, valid);
     expect(await validate(dto, { whitelist: true, forbidNonWhitelisted: true })).toHaveLength(0);
     expect(dto.email).toBe('customer@example.test');
@@ -23,7 +24,7 @@ describe('Validation comptes clients', () => {
     for (const change of [
       { consent: false },
       { consent: 'true' },
-      { password: 'trop-court' },
+      { password: 'court' },
       { password: 'x'.repeat(129) },
       { displayName: '<script>' },
       { displayName: 'x' },
@@ -39,6 +40,18 @@ describe('Validation comptes clients', () => {
         ).length,
       ).toBeGreaterThan(0);
     }
+  });
+  it('applique le minimum à la réinitialisation et au changement de mot de passe', async () => {
+    const reset = { token: 'a'.repeat(43), newPassword: 'Six221' };
+    const change = { currentPassword: 'Ancien123', newPassword: reset.newPassword };
+    expect(await validate(plainToInstance(CustomerResetDto, reset))).toHaveLength(0);
+    expect(await validate(plainToInstance(CustomerPasswordDto, change))).toHaveLength(0);
+    expect(
+      await validate(plainToInstance(CustomerResetDto, { ...reset, newPassword: 'court' })),
+    ).toHaveLength(1);
+    expect(
+      await validate(plainToInstance(CustomerPasswordDto, { ...change, newPassword: 'court' })),
+    ).toHaveLength(1);
   });
   it('borne la fusion aux références UUID uniques et ne reçoit aucun prix client', async () => {
     expect(
@@ -77,7 +90,7 @@ describe('Validation comptes clients', () => {
   it('accepte seulement un jeton e-mail opaque de 256 bits', async () => {
     const body = {
       token: 'a'.repeat(43),
-      newPassword: 'long-test-password-123',
+      newPassword: 'Six221',
     };
     expect(await validate(plainToInstance(CustomerResetDto, body))).toHaveLength(0);
     expect(

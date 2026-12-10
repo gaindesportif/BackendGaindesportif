@@ -20,7 +20,7 @@ const providers: Readonly<Record<string, string>> = {
 const encoded = /^[A-Za-z0-9_-]+$/;
 const digest = (endpoint: string) => createHash('sha256').update(endpoint).digest('hex');
 
-function allowedEndpoint(endpoint: string) {
+export function allowedEndpoint(endpoint: string) {
   if (endpoint.length > 2048) return false;
   try {
     const url = new URL(endpoint);

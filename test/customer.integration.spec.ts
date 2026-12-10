@@ -149,6 +149,9 @@ run('Comptes clients HTTP ↔ PostgreSQL local isolé', () => {
       'email',
       'emailVerifiedAt',
       'id',
+      'locality',
+      'phone',
+      'region',
     ]);
     expect(result.body.user.email).toBe(email);
     expect(result.body.token).toMatch(/^[A-Za-z0-9_-]{43}$/);

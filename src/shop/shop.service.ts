@@ -34,6 +34,7 @@ export function publicMedia(media: ProductMedia) {
     url: media.secureUrl,
     alt: media.alt,
     position: media.position,
+    view: media.view,
   };
 }
 export function serializeProduct(product: ProductWithMedia, admin = false) {
@@ -50,13 +51,16 @@ export function serializeProduct(product: ProductWithMedia, admin = false) {
     colors: product.colors,
     previewColor: product.previewColor,
     flockingPriceXof: product.category === 'maillots' ? product.flockingPriceXof : null,
+    playerPriceXof: product.category === 'maillots' ? product.playerPriceXof : null,
+    kidsEnabled: product.category === 'maillots' && product.kidsEnabled,
     availability: product.availability,
     status: product.status,
     createdAt: product.createdAt,
     updatedAt: product.updatedAt,
     media: product.media
       .filter((media) => media.state === 'ready' && (admin || media.resourceType === 'image'))
-      .map(publicMedia),
+      .map(publicMedia)
+      .sort((a, b) => Number(b.view === 'front') - Number(a.view === 'front')),
     ...(admin
       ? {
           pendingMediaCleanup: product.media.filter((media) => media.state === 'deleting').length,
@@ -162,6 +166,25 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
       pageSize: query.pageSize,
     };
   }
+  async reviews(slug: string) {
+    const product = await this.db.product.findFirst({
+      where: { ...publicProductWhere, slug },
+      select: { id: true },
+    });
+    if (!product) throw new NotFoundException('Produit introuvable.');
+    const where = { productId: product.id };
+    const [summary, entries] = await Promise.all([
+      this.db.productReview.aggregate({ where, _count: true, _avg: { rating: true } }),
+      this.db.productReview.findMany({
+        where,
+        take: 30,
+        orderBy: { createdAt: 'desc' },
+        select: { rating: true, comment: true, createdAt: true },
+      }),
+    ]);
+    return { total: summary._count, average: summary._avg.rating, items: entries };
+  }
+
   async getPublic(slug: string) {
     const product = await this.db.product.findFirst({
       where: { slug, ...publicProductWhere },
@@ -179,13 +202,22 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
     category: string,
     price?: number | null,
     supplement?: number | null,
+    player?: number | null,
   ) {
-    if (category === 'maillots' && (price ?? 0) + (supplement ?? 0) > 2147483647)
+    if (category !== 'maillots') return;
+    if (player != null && (price == null || player <= price))
+      throw new BadRequestException('Le prix Player doit être supérieur au prix Fan.');
+    if (Math.max(price ?? 0, player ?? 0) + (supplement ?? 0) > 2147483647)
       throw new BadRequestException('Le prix du maillot avec flocage est trop élevé.');
   }
 
   async create(dto: ProductDto) {
-    this.validateFlockingPrice(dto.category, dto.priceXof, dto.flockingPriceXof);
+    this.validateFlockingPrice(
+      dto.category,
+      dto.priceXof,
+      dto.flockingPriceXof,
+      dto.playerPriceXof,
+    );
     if (dto.status === 'published')
       throw new BadRequestException(
         'Enregistrez un brouillon et ajoutez une image avant publication.',
@@ -207,6 +239,8 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
           ...dto,
           previewColor: dto.category === 'maillots' ? dto.previewColor : null,
           flockingPriceXof: dto.category === 'maillots' ? dto.flockingPriceXof : null,
+          playerPriceXof: dto.category === 'maillots' ? dto.playerPriceXof : null,
+          kidsEnabled: dto.category === 'maillots' && (dto.kidsEnabled ?? false),
           availability:
             dto.stockQuantity == null
               ? 'on_request'
@@ -235,7 +269,9 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
       const price = dto.priceXof === undefined ? product.priceXof : dto.priceXof;
       const flockingPrice =
         dto.flockingPriceXof === undefined ? product.flockingPriceXof : dto.flockingPriceXof;
-      this.validateFlockingPrice(category, price, flockingPrice);
+      const playerPrice =
+        dto.playerPriceXof === undefined ? product.playerPriceXof : dto.playerPriceXof;
+      this.validateFlockingPrice(category, price, flockingPrice, playerPrice);
       if ((dto.status ?? product.status) === 'published') {
         await this.requireCategory(tx, dto.category ?? product.category);
         const imageCount = await tx.productMedia.count({
@@ -253,6 +289,24 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
             'Un prix positif, un stock renseigné et au moins une photo sont requis pour publier.',
           );
       }
+      if (
+        category === 'maillots' &&
+        (dto.status ?? product.status) === 'published' &&
+        (product.status !== 'published' || product.category !== 'maillots')
+      ) {
+        const views = await tx.productMedia.count({
+          where: {
+            productId: id,
+            state: 'ready',
+            resourceType: 'image',
+            view: { in: ['front', 'back'] },
+          },
+        });
+        if (views < 2)
+          throw new BadRequestException(
+            'Désignez les deux photos Recto et Verso avant de publier ce maillot.',
+          );
+      }
       return serializeProduct(
         await tx.product.update({
           where: { id },
@@ -260,6 +314,8 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
             ...dto,
             previewColor: category === 'maillots' ? dto.previewColor : null,
             flockingPriceXof: category === 'maillots' ? flockingPrice : null,
+            playerPriceXof: category === 'maillots' ? playerPrice : null,
+            kidsEnabled: category === 'maillots' && (dto.kidsEnabled ?? product.kidsEnabled),
             availability: stock == null ? 'on_request' : stock > 0 ? 'available' : 'unavailable',
           },
           include: includeMedia,
@@ -353,11 +409,25 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
   }
   async updateMedia(productId: string, mediaId: string, dto: PatchMediaDto) {
     return this.db.$transaction(async (tx) => {
-      this.modifiable(await this.lockProduct(tx, productId));
+      const product = await this.lockProduct(tx, productId);
+      this.modifiable(product);
       const media = await tx.productMedia.findFirst({
         where: { id: mediaId, productId, state: 'ready' },
       });
       if (!media) throw new NotFoundException('Média introuvable.');
+      if (dto.view !== undefined && dto.view !== media.view) {
+        if (dto.view && media.resourceType !== 'image')
+          throw new BadRequestException('Choisissez une photo pour le recto ou le verso.');
+        if (media.view && product.category === 'maillots' && product.status === 'published')
+          throw new BadRequestException(
+            'Désignez une autre photo pour remplacer cette vue, ou passez le maillot en brouillon.',
+          );
+        if (dto.view)
+          await tx.productMedia.updateMany({
+            where: { productId, state: 'ready', view: dto.view },
+            data: { view: null },
+          });
+      }
       let position = media.position;
       if (dto.position !== undefined) {
         const ordered = await tx.productMedia.findMany({
@@ -389,6 +459,10 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
       const media = await tx.productMedia.findUnique({ where: { id: mediaId } });
       if (!media) return { deleted: true, pendingMediaCleanup: 0 };
       if (media.productId !== productId) throw new NotFoundException('Média introuvable.');
+      if (media.view && product.category === 'maillots' && product.status === 'published')
+        throw new BadRequestException(
+          'Remplacez cette vue ou passez le maillot en brouillon avant de retirer sa photo.',
+        );
       await tx.productMedia.update({
         where: { id: mediaId },
         data: {

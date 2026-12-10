@@ -3,6 +3,7 @@ import {
   ArrayMaxSize,
   ArrayUnique,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsOptional,
@@ -48,6 +49,10 @@ export class ProductDto {
   @MaxLength(40)
   previewColor?: string | null;
   @IsOptional() @IsInt() @Min(1) @Max(2147483647) flockingPriceXof?: number | null;
+  @IsOptional() @IsInt() @Min(1) @Max(2147483647) playerPriceXof?: number | null;
+  @ValidateIf((_object, value: unknown) => value !== undefined)
+  @IsBoolean()
+  kidsEnabled?: boolean;
   @ValidateIf((_object, value: unknown) => value !== undefined)
   @IsIn(['on_request', 'available', 'unavailable'])
   availability?: string;
@@ -97,6 +102,10 @@ export class PatchProductDto {
   @MaxLength(40)
   previewColor?: string | null;
   @IsOptional() @IsInt() @Min(1) @Max(2147483647) flockingPriceXof?: number | null;
+  @IsOptional() @IsInt() @Min(1) @Max(2147483647) playerPriceXof?: number | null;
+  @ValidateIf((_object, value: unknown) => value !== undefined)
+  @IsBoolean()
+  kidsEnabled?: boolean;
   @ValidateIf((_object, value: unknown) => value !== undefined)
   @IsIn(['on_request', 'available', 'unavailable'])
   availability?: string;
@@ -139,6 +148,7 @@ export class ConfirmMediaDto {
   alt?: string;
 }
 export class PatchMediaDto extends ConfirmMediaDto {
+  @IsOptional() @IsIn(['front', 'back']) view?: 'front' | 'back' | null;
   @ValidateIf((_object, value: unknown) => value !== undefined)
   @IsInt()
   @Min(0)

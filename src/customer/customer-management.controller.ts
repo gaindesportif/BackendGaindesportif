@@ -20,8 +20,11 @@ import { CustomerManagementService } from './customer-management.service';
 export class CustomerManagementController {
   constructor(private readonly management: CustomerManagementService) {}
   @Get()
-  list(@Query('page') page?: string) {
-    return this.management.list(page);
+  list(
+    @Query('page') page?: string,
+    @Query('reference', new ParseUUIDPipe({ optional: true })) reference?: string,
+  ) {
+    return this.management.list(page, reference);
   }
   @Patch(':id/status')
   @HttpCode(200)

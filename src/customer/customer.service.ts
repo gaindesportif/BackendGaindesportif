@@ -1,24 +1,35 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { createHash, randomBytes } from 'node:crypto';
 import { MailService, GENERIC_RESET_MESSAGE } from '../mail/mail.service';
 import { DatabaseService } from '../database/database.service';
-import type { CustomerAccount, CustomerEmailPurpose, Prisma } from '../generated/prisma/client';
+import type { CustomerAccount, CustomerEmailPurpose } from '../generated/prisma/client';
+import { Prisma } from '../generated/prisma/client';
+import { OrderPushService } from './order-push.service';
+import { normalizedContact } from './order-details';
 import { hashPassword, verifyPassword } from '../admin/password';
 import { isDuplicate } from '../admin/admin.service';
 import { serializeProduct } from '../shop/shop.service';
 import { orderedProductMedia, publicProductWhere } from '../shop/public-product';
-import type { CustomerPreparedRequestDto, RegisterCustomerDto } from './customer.dto';
+import type {
+  CustomerCheckoutDto,
+  CustomerPreparedRequestDto,
+  CustomerProfileDto,
+  ProductReviewDto,
+  RegisterCustomerDto,
+} from './customer.dto';
 
 type Transaction = Prisma.TransactionClient;
 export type CustomerUser = Pick<
   CustomerAccount,
-  'id' | 'email' | 'displayName' | 'createdAt' | 'emailVerifiedAt'
+  'id' | 'email' | 'displayName' | 'createdAt' | 'emailVerifiedAt' | 'phone' | 'region' | 'locality'
 >;
 export type AuthenticatedCustomer = { user: CustomerUser; sessionId: string };
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -32,6 +43,8 @@ export class CustomerService {
   constructor(
     private readonly db: DatabaseService,
     private readonly mail: MailService,
+    private readonly orderPush: OrderPushService,
+    private readonly settings: ConfigService,
   ) {}
   config() {
     return { emailEnabled: this.mail.configured() };
@@ -46,6 +59,7 @@ export class CustomerService {
             displayName: dto.displayName,
             passwordHash,
             consentAt: new Date(),
+            ...normalizedContact(dto),
           },
         });
         const verificationQueued = this.mail.configured()
@@ -208,12 +222,12 @@ export class CustomerService {
     });
     return true;
   }
-  async updateProfile(auth: AuthenticatedCustomer, displayName: string) {
+  async updateProfile(auth: AuthenticatedCustomer, dto: CustomerProfileDto) {
     return this.db.$transaction(async (tx) => {
       await this.lockAuthenticated(tx, auth);
       const account = await tx.customerAccount.update({
         where: { id: auth.user.id },
-        data: { displayName },
+        data: { displayName: dto.displayName, ...normalizedContact(dto) },
       });
       return { user: this.safe(account) };
     });
@@ -362,10 +376,15 @@ export class CustomerService {
         createdAt: entry.createdAt,
         processingStatus: entry.processingStatus,
         statusUpdatedAt: entry.statusUpdatedAt,
+        orderDetails: entry.orderDetails,
       })),
     };
   }
-  async prepareRequest(auth: AuthenticatedCustomer, dto: CustomerPreparedRequestDto) {
+  async prepareRequest(
+    auth: AuthenticatedCustomer,
+    dto: CustomerPreparedRequestDto,
+    checkout?: CustomerCheckoutDto,
+  ) {
     const payloadHash = digest(
       JSON.stringify([
         dto.productId,
@@ -373,35 +392,105 @@ export class CustomerService {
         dto.size ?? null,
         dto.color ?? null,
         ...(dto.withFlocking ? [true] : []),
+        ...(checkout
+          ? [
+              checkout.fulfillment,
+              checkout.edition ?? null,
+              checkout.age ?? null,
+              checkout.flocking
+                ? [
+                    checkout.flocking.name,
+                    checkout.flocking.number,
+                    checkout.flocking.namePosition.x,
+                    checkout.flocking.namePosition.y,
+                    checkout.flocking.numberPosition.x,
+                    checkout.flocking.numberPosition.y,
+                    ...(checkout.flocking.inkColor ? [checkout.flocking.inkColor] : []),
+                  ]
+                : null,
+            ]
+          : []),
       ]),
     );
-    await this.db.$transaction(async (tx) => {
-      await this.lockAuthenticated(tx, auth);
+    return this.db.$transaction(async (tx) => {
+      const account = await this.lockAuthenticated(tx, auth);
       const existing = await tx.customerPreparedRequest.findUnique({
         where: { accountId_requestKey: { accountId: auth.user.id, requestKey: dto.requestKey } },
       });
       if (existing) {
         if (existing.payloadHash !== payloadHash)
           throw new ConflictException('Cette demande a déjà été préparée avec d’autres choix.');
-        return;
+        return { id: existing.id, unitPriceXof: existing.priceXof };
       }
       const product = await this.requirePublicProduct(tx, dto.productId);
       if (product.stockQuantity == null || dto.quantity > product.stockQuantity)
         throw new BadRequestException('La quantité demandée dépasse le stock disponible.');
       if (product.availability === 'unavailable')
         throw new BadRequestException('Ce produit est indisponible.');
+      const isJersey = product.category === 'maillots';
+      const age = checkout?.age;
+      const kid = age !== undefined;
       if (
-        (product.sizes.length > 0 && !product.sizes.includes(dto.size ?? '')) ||
+        (kid && (!isJersey || !product.kidsEnabled || dto.size !== undefined)) ||
+        (!kid && product.sizes.length > 0 && !product.sizes.includes(dto.size ?? '')) ||
         (product.sizes.length === 0 && dto.size !== undefined) ||
         (product.colors.length > 0 && !product.colors.includes(dto.color ?? '')) ||
         (product.colors.length === 0 && dto.color !== undefined)
       )
         throw new BadRequestException('Choisissez les options proposées pour ce produit.');
-      const supplement =
-        dto.withFlocking && product.category === 'maillots' ? product.flockingPriceXof : null;
+      const edition = checkout?.edition;
+      if ((edition && !isJersey) || (edition === 'player' && product.playerPriceXof == null))
+        throw new BadRequestException('Cette version du maillot est indisponible.');
+      const supplement = dto.withFlocking && isJersey ? product.flockingPriceXof : null;
       if (dto.withFlocking && supplement === null)
         throw new BadRequestException('Le flocage est indisponible pour ce produit.');
-      await tx.customerPreparedRequest.create({
+      let orderDetails: Prisma.InputJsonValue | undefined;
+      if (checkout) {
+        if (!account.phone || !account.region || !account.locality)
+          throw new BadRequestException(
+            'Complétez votre téléphone, région et localité dans votre compte.',
+          );
+        if (Boolean(dto.withFlocking) !== Boolean(checkout.flocking))
+          throw new BadRequestException('Indiquez le nom et le numéro du flocage.');
+        const media = product.media.filter(
+          (item) => item.state === 'ready' && item.resourceType === 'image',
+        );
+        const front = media.find((item) => item.view === 'front') ?? media[0];
+        const back = media.find((item) => item.view === 'back');
+        if (checkout.flocking && !back)
+          throw new BadRequestException('Le flocage nécessite une photo du verso.');
+        const flocking = checkout.flocking;
+        const flockingPreviewColor = product.previewColor || dto.color || '';
+        orderDetails = {
+          fulfillment: checkout.fulfillment,
+          ...(isJersey ? { edition: edition ?? 'fan' } : {}),
+          ...(kid ? { age } : {}),
+          image: front?.secureUrl ?? null,
+          backImage: back?.secureUrl ?? null,
+          ...(flocking
+            ? {
+                flockingPreviewColor,
+                flocking: {
+                  name: flocking.name,
+                  number: flocking.number,
+                  ...(flocking.inkColor ? { inkColor: flocking.inkColor } : {}),
+                  namePosition: { ...flocking.namePosition },
+                  numberPosition: { ...flocking.numberPosition },
+                },
+              }
+            : {}),
+          contact: {
+            displayName: account.displayName,
+            email: account.email,
+            phone: account.phone,
+            region: account.region,
+            locality: account.locality,
+          },
+        };
+      }
+      const priceXof =
+        (edition === 'player' ? product.playerPriceXof! : product.priceXof!) + (supplement ?? 0);
+      const entry = await tx.customerPreparedRequest.create({
         data: {
           accountId: auth.user.id,
           productId: product.id,
@@ -409,28 +498,78 @@ export class CustomerService {
           payloadHash,
           productName: product.name,
           productSlug: product.slug,
-          priceXof: product.priceXof! + (supplement ?? 0),
+          priceXof,
           quantity: dto.quantity,
           size: dto.size,
           color: dto.color,
+          orderDetails,
         },
       });
-      const excess = await tx.customerPreparedRequest.findMany({
-        where: { accountId: auth.user.id },
-        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
-        skip: 50,
-        select: { id: true },
-      });
-      if (excess.length)
-        await tx.customerPreparedRequest.deleteMany({
-          where: { accountId: auth.user.id, id: { in: excess.map((entry) => entry.id) } },
+      const orderAlertEmail = this.settings.get<string>('ORDER_ALERT_EMAIL');
+      if (checkout && orderAlertEmail && this.mail.configured()) {
+        const url = new URL('/administration/demandes', this.mail.siteUrl());
+        url.searchParams.set('reference', entry.id);
+        const total = new Intl.NumberFormat('fr-SN').format(entry.priceXof * entry.quantity);
+        await this.mail.enqueue(tx, {
+          accountId: account.id,
+          kind: 'commercial_order',
+          dedupeKey: `commercial_order:${entry.id}`,
+          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+          message: {
+            to: orderAlertEmail,
+            subject: 'Nouvelle demande de commande',
+            text: [
+              'Une demande de commande attend votre confirmation dans Gaindé Sportif.',
+              `Référence : ${entry.id}`,
+              `Article : ${entry.productName}`,
+              `Quantité : ${entry.quantity}`,
+              `Total des articles : ${total} F CFA`,
+              '',
+              `Ouvrir la demande : ${url.href}`,
+            ].join('\n'),
+          },
         });
+      }
+      await this.orderPush.enqueue(tx, entry.id);
+      if (!checkout) {
+        const excess = await tx.customerPreparedRequest.findMany({
+          where: { accountId: auth.user.id, orderDetails: { equals: Prisma.DbNull } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+          skip: 50,
+          select: { id: true },
+        });
+        if (excess.length)
+          await tx.customerPreparedRequest.deleteMany({
+            where: { accountId: auth.user.id, id: { in: excess.map((item) => item.id) } },
+          });
+      }
+      return { id: entry.id, unitPriceXof: entry.priceXof };
     });
   }
   async clearPreparedRequests(auth: AuthenticatedCustomer) {
     await this.db.$transaction(async (tx) => {
       await this.lockAuthenticated(tx, auth);
-      await tx.customerPreparedRequest.deleteMany({ where: { accountId: auth.user.id } });
+      await tx.customerPreparedRequest.deleteMany({
+        where: { accountId: auth.user.id, orderDetails: { equals: Prisma.DbNull } },
+      });
+    });
+  }
+  async review(auth: AuthenticatedCustomer, dto: ProductReviewDto) {
+    return this.db.$transaction(async (tx) => {
+      await this.lockAuthenticated(tx, auth);
+      const product = await this.requirePublicProduct(tx, dto.productId);
+      const delivered = await tx.customerPreparedRequest.findFirst({
+        where: { productId: product.id, accountId: auth.user.id, processingStatus: 'delivered' },
+        select: { id: true },
+      });
+      if (!delivered)
+        throw new ForbiddenException('Vous pourrez donner votre avis après réception.');
+      await tx.productReview.upsert({
+        where: { productId_accountId: { productId: product.id, accountId: auth.user.id } },
+        create: { ...dto, accountId: auth.user.id },
+        update: { rating: dto.rating, comment: dto.comment },
+      });
+      return { ok: true };
     });
   }
   private async createSession(tx: Transaction, account: CustomerAccount) {
@@ -464,7 +603,10 @@ export class CustomerService {
   private async requirePublicProduct(tx: Transaction, id: string) {
     // Share lock prevents a simultaneous unpublication/deletion between validation and the reference write.
     await tx.$queryRaw`SELECT id FROM gainde_v1.products WHERE id = ${id}::uuid FOR SHARE`;
-    const product = await tx.product.findFirst({ where: { id, ...publicProductWhere } });
+    const product = await tx.product.findFirst({
+      where: { id, ...publicProductWhere },
+      include: orderedProductMedia,
+    });
     if (!product) throw new NotFoundException('Produit introuvable.');
     return product;
   }
@@ -491,6 +633,9 @@ export class CustomerService {
       displayName: account.displayName,
       createdAt: account.createdAt,
       emailVerifiedAt: account.emailVerifiedAt,
+      phone: account.phone,
+      region: account.region,
+      locality: account.locality,
     };
   }
 }

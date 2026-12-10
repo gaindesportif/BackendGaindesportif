@@ -52,6 +52,16 @@ describe('configuration e-mail', () => {
       MAIL_FROM: 'support@gaindesportif.com',
     };
     expect(validateEnvironment(brevo).MAIL_ENABLED).toBe(true);
+    expect(validateEnvironment(brevo).ORDER_ALERT_EMAIL).toBe('commercialgaindesportif@gmail.com');
+    expect(validateEnvironment({ ...brevo, ORDER_ALERT_EMAIL: '' }).ORDER_ALERT_EMAIL).toBe('');
+    expect(
+      validateEnvironment({ ...base, ORDER_ALERT_EMAIL: 'commercial@example.test' })
+        .ORDER_ALERT_EMAIL,
+    ).toBe('commercial@example.test');
+    expect(validateEnvironment(base).ORDER_ALERT_EMAIL).toBeUndefined();
+    expect(() => validateEnvironment({ ...brevo, ORDER_ALERT_EMAIL: 'invalide' })).toThrow(
+      'ORDER_ALERT_EMAIL',
+    );
     expect(() => validateEnvironment({ ...brevo, MAIL_FROM: 'other@example.test' })).toThrow();
     expect(() => validateEnvironment({ ...brevo, SMTP_PORT: 1025 })).toThrow();
   });

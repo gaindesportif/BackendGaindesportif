@@ -38,6 +38,9 @@ export class ProductsController {
   @Get() list(@Query() query: ListProductsDto) {
     return this.shop.list(query);
   }
+  @Get(':slug/reviews') reviews(@Param('slug') slug: string) {
+    return this.shop.reviews(slug);
+  }
   @Get(':slug') get(@Param('slug') slug: string) {
     return this.shop.getPublic(slug);
   }

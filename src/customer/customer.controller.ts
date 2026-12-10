@@ -18,6 +18,8 @@ import {
   CustomerLoginDto,
   CustomerPasswordDto,
   CustomerPreparedRequestDto,
+  CustomerCheckoutDto,
+  ProductReviewDto,
   CustomerProfileDto,
   CustomerForgotDto,
   CustomerResetDto,
@@ -94,7 +96,7 @@ export class CustomerController {
   @Patch('profile')
   @UseGuards(CustomerGuard)
   profile(@Req() request: CustomerRequest, @Body() dto: CustomerProfileDto) {
-    return this.customers.updateProfile(request.customer, dto.displayName);
+    return this.customers.updateProfile(request.customer, dto);
   }
   @Delete('profile')
   @HttpCode(204)
@@ -164,6 +166,18 @@ export class CustomerController {
   @UseGuards(CustomerGuard)
   prepareRequest(@Req() request: CustomerRequest, @Body() dto: CustomerPreparedRequestDto) {
     return this.customers.prepareRequest(request.customer, dto);
+  }
+  @Post('requests/checkout')
+  @UseGuards(CustomerGuard)
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
+  checkout(@Req() request: CustomerRequest, @Body() dto: CustomerCheckoutDto) {
+    return this.customers.prepareRequest(request.customer, dto, dto);
+  }
+  @Post('reviews')
+  @UseGuards(CustomerGuard)
+  @Throttle({ default: { limit: 6, ttl: 60000 } })
+  review(@Req() request: CustomerRequest, @Body() dto: ProductReviewDto) {
+    return this.customers.review(request.customer, dto);
   }
   @Delete('requests')
   @HttpCode(204)

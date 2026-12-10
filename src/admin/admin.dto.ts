@@ -37,3 +37,11 @@ export class PasswordDto {
   @IsString() @MinLength(1) @MaxLength(128) currentPassword!: string;
   @IsString() @MinLength(adminPasswordMinLength) @MaxLength(128) newPassword!: string;
 }
+
+export class ChangeUsernameDto {
+  @IsString() @MinLength(1) @MaxLength(128) currentPassword!: string;
+  @Transform(trim)
+  @IsString()
+  @Matches(newAdminUsernamePattern)
+  newUsername!: string;
+}
