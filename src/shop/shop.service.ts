@@ -27,6 +27,7 @@ type ProductWithMedia = Product & {
 };
 type Transaction = Prisma.TransactionClient;
 const includeMedia = orderedProductMedia;
+const noReviews = { total: 0, average: null };
 export function publicMedia(media: ProductMedia) {
   return {
     id: media.id,
@@ -159,12 +160,38 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
       }),
       this.db.product.count({ where }),
     ]);
+    const ratings =
+      admin || !products.length
+        ? []
+        : await this.db.productReview.groupBy({
+            by: ['productId'],
+            where: { productId: { in: products.map((product) => product.id) } },
+            _count: { _all: true },
+            _avg: { rating: true },
+          });
+    const reviewSummaries = new Map(
+      ratings.map((rating) => [
+        rating.productId,
+        { total: rating._count._all, average: rating._avg.rating },
+      ]),
+    );
     return {
-      items: products.map((product) => serializeProduct(product, admin)),
+      items: products.map((product) => ({
+        ...serializeProduct(product, admin),
+        ...(admin ? {} : { reviewSummary: reviewSummaries.get(product.id) ?? noReviews }),
+      })),
       total,
       page: query.page,
       pageSize: query.pageSize,
     };
+  }
+  private async reviewSummary(productId: string) {
+    const result = await this.db.productReview.aggregate({
+      where: { productId },
+      _count: true,
+      _avg: { rating: true },
+    });
+    return { total: result._count, average: result._avg.rating };
   }
   async reviews(slug: string) {
     const product = await this.db.product.findFirst({
@@ -174,15 +201,26 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
     if (!product) throw new NotFoundException('Produit introuvable.');
     const where = { productId: product.id };
     const [summary, entries] = await Promise.all([
-      this.db.productReview.aggregate({ where, _count: true, _avg: { rating: true } }),
+      this.reviewSummary(product.id),
       this.db.productReview.findMany({
         where,
         take: 30,
         orderBy: { createdAt: 'desc' },
-        select: { rating: true, comment: true, createdAt: true },
+        select: {
+          rating: true,
+          comment: true,
+          createdAt: true,
+          account: { select: { displayName: true } },
+        },
       }),
     ]);
-    return { total: summary._count, average: summary._avg.rating, items: entries };
+    return {
+      ...summary,
+      items: entries.map(({ account, ...entry }) => ({
+        ...entry,
+        authorName: account.displayName,
+      })),
+    };
   }
 
   async getPublic(slug: string) {
@@ -191,7 +229,7 @@ export class ShopService implements OnModuleInit, OnModuleDestroy {
       include: includeMedia,
     });
     if (!product) throw new NotFoundException('Produit introuvable.');
-    return serializeProduct(product);
+    return { ...serializeProduct(product), reviewSummary: await this.reviewSummary(product.id) };
   }
   async get(id: string) {
     const product = await this.db.product.findUnique({ where: { id }, include: includeMedia });

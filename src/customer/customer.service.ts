@@ -355,14 +355,19 @@ export class CustomerService {
       orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
       take: 50,
     });
-    const products = await this.db.product.findMany({
-      where: {
-        ...publicProductWhere,
-        id: { in: entries.flatMap((entry) => (entry.productId ? [entry.productId] : [])) },
-      },
-      include: orderedProductMedia,
-    });
+    const productIds = entries.flatMap((entry) => (entry.productId ? [entry.productId] : []));
+    const [products, reviews] = await Promise.all([
+      this.db.product.findMany({
+        where: { ...publicProductWhere, id: { in: productIds } },
+        include: orderedProductMedia,
+      }),
+      this.db.productReview.findMany({
+        where: { accountId: auth.user.id, productId: { in: productIds } },
+        select: { productId: true },
+      }),
+    ]);
     const visible = new Map(products.map((product) => [product.id, serializeProduct(product)]));
+    const reviewed = new Set(reviews.map((review) => review.productId));
     return {
       items: entries.map((entry) => ({
         id: entry.id,
@@ -377,6 +382,12 @@ export class CustomerService {
         processingStatus: entry.processingStatus,
         statusUpdatedAt: entry.statusUpdatedAt,
         orderDetails: entry.orderDetails,
+        reviewTarget:
+          entry.productId &&
+          entry.processingStatus === 'delivered' &&
+          (visible.has(entry.productId) || reviewed.has(entry.productId))
+            ? { productId: entry.productId, hasReview: reviewed.has(entry.productId) }
+            : null,
       })),
     };
   }
@@ -554,20 +565,39 @@ export class CustomerService {
       });
     });
   }
+  async ownReview(auth: AuthenticatedCustomer, productId: string) {
+    const accountId = auth.user.id;
+    const review = await this.db.productReview.findUnique({
+      where: { productId_accountId: { productId, accountId } },
+      select: { rating: true, comment: true },
+    });
+    if (review) return { eligible: true, review };
+    const delivered = await this.db.customerPreparedRequest.findFirst({
+      where: { productId, accountId, processingStatus: 'delivered', product: publicProductWhere },
+      select: { id: true },
+    });
+    return { eligible: Boolean(delivered), review: null };
+  }
   async review(auth: AuthenticatedCustomer, dto: ProductReviewDto) {
     return this.db.$transaction(async (tx) => {
       await this.lockAuthenticated(tx, auth);
-      const product = await this.requirePublicProduct(tx, dto.productId);
-      const delivered = await tx.customerPreparedRequest.findFirst({
-        where: { productId: product.id, accountId: auth.user.id, processingStatus: 'delivered' },
-        select: { id: true },
-      });
-      if (!delivered)
-        throw new ForbiddenException('Vous pourrez donner votre avis après réception.');
+      const { productId, rating, comment } = dto;
+      const accountId = auth.user.id;
+      const where = { productId_accountId: { productId, accountId } };
+      const existing = await tx.productReview.findUnique({ where, select: { productId: true } });
+      if (!existing) {
+        await this.requirePublicProduct(tx, productId);
+        const delivered = await tx.customerPreparedRequest.findFirst({
+          where: { productId, accountId, processingStatus: 'delivered' },
+          select: { id: true },
+        });
+        if (!delivered)
+          throw new ForbiddenException('Vous pourrez donner votre avis après réception.');
+      }
       await tx.productReview.upsert({
-        where: { productId_accountId: { productId: product.id, accountId: auth.user.id } },
-        create: { ...dto, accountId: auth.user.id },
-        update: { rating: dto.rating, comment: dto.comment },
+        where,
+        create: { productId, accountId, rating, comment },
+        update: { rating, comment },
       });
       return { ok: true };
     });

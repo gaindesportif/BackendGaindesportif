@@ -633,11 +633,16 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
       .expect(200);
     expect(unknownOrder.body.items).toEqual([]);
     await byReference('invalid').auth(adminToken, { type: 'bearer' }).expect(400);
-    const review = (rating: number, bearer = account.token) =>
+    const ownReview = () => server.get(`/api/v1/customer/reviews/${product.id}`);
+    await ownReview().expect(401);
+    await ownReview()
+      .auth(account.token, { type: 'bearer' })
+      .expect(200, { eligible: false, review: null });
+    const review = (rating: number, bearer = account.token, comment = 'Avis de recette') =>
       server
         .post('/api/v1/customer/reviews')
         .auth(bearer, { type: 'bearer' })
-        .send({ productId: product.id, rating, comment: 'Avis de recette' });
+        .send({ productId: product.id, rating, comment });
     await review(5).expect(403);
     const change = (status: string, version: number) =>
       server
@@ -670,15 +675,37 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
     ).toBe(1);
     await review(0).expect(400);
     await review(5, other.token).expect(403);
+    await ownReview()
+      .auth(account.token, { type: 'bearer' })
+      .expect(200, { eligible: true, review: null });
+    const beforeReview = await server.get(`/api/v1/products/${product.slug}`).expect(200);
+    expect(beforeReview.body.reviewSummary).toEqual({ total: 0, average: null });
     await review(5).expect(201);
-    await review(4).expect(201);
+    await review(4, account.token, 'Avis modifié').expect(201);
+    await ownReview()
+      .auth(account.token, { type: 'bearer' })
+      .expect(200, { eligible: true, review: { rating: 4, comment: 'Avis modifié' } });
+    await ownReview()
+      .auth(other.token, { type: 'bearer' })
+      .expect(200, { eligible: false, review: null });
     const reviews = await server.get(`/api/v1/products/${product.slug}/reviews`).expect(200);
     expect(reviews.body).toMatchObject({
       total: 1,
       average: 4,
-      items: [{ rating: 4, comment: 'Avis de recette' }],
+      items: [{ rating: 4, comment: 'Avis modifié', authorName: profile.body.user.displayName }],
     });
-    expect(reviews.body.items[0]).not.toHaveProperty('accountId');
+    expect(Object.keys(reviews.body.items[0]).sort()).toEqual([
+      'authorName',
+      'comment',
+      'createdAt',
+      'rating',
+    ]);
+    const updatedProduct = await server.get(`/api/v1/products/${product.slug}`).expect(200);
+    expect(updatedProduct.body.reviewSummary).toEqual({ total: 1, average: 4 });
+    const catalogue = await server.get('/api/v1/products').query({ q: product.name }).expect(200);
+    expect(catalogue.body.items).toEqual([
+      expect.objectContaining({ id: product.id, reviewSummary: { total: 1, average: 4 } }),
+    ]);
     await server
       .delete('/api/v1/customer/requests')
       .auth(account.token, { type: 'bearer' })
@@ -687,7 +714,11 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
       .get('/api/v1/customer/requests')
       .auth(account.token, { type: 'bearer' })
       .expect(200);
-    expect(active.body.items[0]).toMatchObject({ id: entryId, processingStatus: 'delivered' });
+    expect(active.body.items[0]).toMatchObject({
+      id: entryId,
+      processingStatus: 'delivered',
+      reviewTarget: { productId: product.id, hasReview: true },
+    });
     const isolated = await server
       .get('/api/v1/customer/requests')
       .auth(other.token, { type: 'bearer' })
@@ -718,6 +749,15 @@ run('E-mails clients : HTTP, PostgreSQL et véritable SMTP local', () => {
     await changePickup('shipped', 2).expect(400);
     await changePickup('ready', 2).expect(200);
     await changePickup('delivered', 3).expect(200);
+    await db.product.update({ where: { id: product.id }, data: { status: 'draft' } });
+    await review(3, account.token, 'Avis conservé hors catalogue').expect(201);
+    await ownReview()
+      .auth(account.token, { type: 'bearer' })
+      .expect(200, {
+        eligible: true,
+        review: { rating: 3, comment: 'Avis conservé hors catalogue' },
+      });
+    await server.get(`/api/v1/products/${product.slug}/reviews`).expect(404);
   }, 20000);
   it('supprime les jetons et les e-mails en attente avec le compte', async () => {
     const account = await create();

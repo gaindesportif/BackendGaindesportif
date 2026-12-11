@@ -173,6 +173,11 @@ export class CustomerController {
   checkout(@Req() request: CustomerRequest, @Body() dto: CustomerCheckoutDto) {
     return this.customers.prepareRequest(request.customer, dto, dto);
   }
+  @Get('reviews/:productId')
+  @UseGuards(CustomerGuard)
+  ownReview(@Req() request: CustomerRequest, @Param('productId', ParseUUIDPipe) productId: string) {
+    return this.customers.ownReview(request.customer, productId);
+  }
   @Post('reviews')
   @UseGuards(CustomerGuard)
   @Throttle({ default: { limit: 6, ttl: 60000 } })
